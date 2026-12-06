@@ -3,60 +3,83 @@ import os
 
 from dotenv import load_dotenv
 from groq import Groq
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
-
+from typing import TypedDict, Any
+from langgraph.graph import StateGraph, START, END
+from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import FAISS
+# Define shared state for LangGraph
+class RAGState(TypedDict):
+    query: str
+    vector_store: Any
+    retrieved_chunks: list
+    answer: str
 load_dotenv()
 
 MODEL = "openai/gpt-oss-120b"
 
+# Initialize embedding model
+embedding_model = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/all-MiniLM-L6-v2",
+    encode_kwargs={"normalize_embeddings": True}
+)
 
-# STAGE 2: Split document into chunks
-def split_into_chunks(text, chunk_size=30, overlap=5):
-    words = text.split()
-    chunks = []
-    start = 0
 
-    while start < len(words):
-        end = start + chunk_size
-        chunk = words[start:end]
-        chunks.append(" ".join(chunk))
-        start += chunk_size - overlap
+# STEP 1: Split document using LangChain
+def split_document(text):
+
+    document = Document(
+        page_content=text,
+        metadata={"source": "uploaded_document"}
+    )
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=500,
+        chunk_overlap=100
+    )
+
+    chunks = splitter.split_documents([document])
 
     return chunks
 
 
-# STAGE 3: Retrieve relevant chunks
-def retrieve_chunks(query, chunks, top_k=2):
-    if not chunks:
-        return []
+# STEP 2: Create FAISS vector database
+def create_vector_store(text):
 
-    vectorizer = TfidfVectorizer()
-    chunk_vectors = vectorizer.fit_transform(chunks)
+    chunks = split_document(text)
 
-    query_vector = vectorizer.transform([query])
+    vector_store = FAISS.from_documents(
+        documents=chunks,
+        embedding=embedding_model
+    )
 
-    similarity_scores = cosine_similarity(
-        query_vector,
-        chunk_vectors
-    )[0]
+    return vector_store
 
-    ranked_indexes = similarity_scores.argsort()[::-1]
+
+# STEP 3: Retrieve using LangChain retriever
+def retrieve_chunks(vector_store, query, top_k=2):
+
+    retriever = vector_store.as_retriever(
+        search_kwargs={"k": top_k}
+    )
+
+    retrieved_documents = retriever.invoke(query)
 
     results = []
 
-    for index in ranked_indexes[:top_k]:
-        if similarity_scores[index] > 0:
-            results.append({
-                "chunk": chunks[index],
-                "score": float(similarity_scores[index])
-            })
+    for document in retrieved_documents:
+
+        results.append({
+            "chunk": document.page_content
+        })
 
     return results
 
 
-# STAGE 4: Generate an answer using Groq
+# STEP 4: Generate answer using Groq
 def generate_answer(query, retrieved_chunks):
+
     if not retrieved_chunks:
         return "I couldn't find relevant information in your document."
 
@@ -67,7 +90,7 @@ def generate_answer(query, retrieved_chunks):
     api_key = os.getenv("GROQ_API_KEY")
 
     if not api_key:
-        raise ValueError("GROQ_API_KEY not found. Check your .env file.")
+        raise ValueError("GROQ_API_KEY not found.")
 
     client = Groq(api_key=api_key)
 
@@ -105,12 +128,66 @@ def generate_answer(query, retrieved_chunks):
     return response.choices[0].message.content
 
 
-# Complete RAG pipeline
-def ask_question(document_text, query):
-    chunks = split_into_chunks(document_text)
+# COMPLETE RAG PIPELINE
 
-    retrieved_chunks = retrieve_chunks(query, chunks)
+# LANGGRAPH NODE 1: Retrieve relevant documents
+def retrieve_node(state: RAGState):
 
-    answer = generate_answer(query, retrieved_chunks)
+    print("Executing retrieval node...")
 
-    return answer, retrieved_chunks
+    retrieved_chunks = retrieve_chunks(
+        state["vector_store"],
+        state["query"]
+    )
+
+    return {
+        "retrieved_chunks": retrieved_chunks
+    }
+
+
+# LANGGRAPH NODE 2: Generate answer
+def generate_node(state: RAGState):
+
+    print("Executing answer generation node...")
+
+    answer = generate_answer(
+        state["query"],
+        state["retrieved_chunks"]
+    )
+
+    return {
+        "answer": answer
+    }
+
+
+# BUILD LANGGRAPH WORKFLOW
+
+builder = StateGraph(RAGState)
+
+# Register nodes
+builder.add_node("retrieve", retrieve_node)
+builder.add_node("generate", generate_node)
+
+# Define execution order
+builder.add_edge(START, "retrieve")
+builder.add_edge("retrieve", "generate")
+builder.add_edge("generate", END)
+
+# Compile the graph
+rag_graph = builder.compile()
+
+
+# RUN COMPLETE RAG WORKFLOW
+def ask_question(vector_store, query):
+
+    initial_state = {
+        "query": query,
+        "vector_store": vector_store,
+        "retrieved_chunks": [],
+        "answer": ""
+    }
+
+    result = rag_graph.invoke(initial_state)
+
+    return result["answer"], result["retrieved_chunks"]
+

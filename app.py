@@ -1,7 +1,7 @@
 
 import streamlit as st
 
-from rag import ask_question
+from rag import create_vector_store, ask_question
 
 st.set_page_config(
     page_title="AskMyNotes",
@@ -21,7 +21,8 @@ if "document_text" not in st.session_state:
 
 if "uploaded_file_name" not in st.session_state:
     st.session_state.uploaded_file_name = ""
-
+if "vector_store" not in st.session_state:
+    st.session_state.vector_store = None
 
 # Upload document
 uploaded_file = st.file_uploader(
@@ -33,20 +34,21 @@ if uploaded_file is not None:
 
     document_text = uploaded_file.getvalue().decode("utf-8")
 
-    # Reset chat when a different document is uploaded
     if (
         uploaded_file.name != st.session_state.uploaded_file_name
         or document_text != st.session_state.document_text
     ):
+
         st.session_state.document_text = document_text
         st.session_state.uploaded_file_name = uploaded_file.name
         st.session_state.messages = []
 
-    st.success(f"Document uploaded: {uploaded_file.name}")
+        # Create the vector database once for this document
+        st.session_state.vector_store = create_vector_store(
+            document_text
+        )
 
-    st.caption(
-        f"Document size: {len(document_text.split())} words"
-    )
+    st.success(f"Document uploaded: {uploaded_file.name}")
 
 
 # Display previous messages
@@ -92,8 +94,8 @@ if st.session_state.document_text:
 
                 try:
                     answer, retrieved_chunks = ask_question(
-                        st.session_state.document_text,
-                        query
+                    st.session_state.vector_store,
+                    query
                     )
 
                     st.write(answer)
@@ -107,9 +109,7 @@ if st.session_state.document_text:
                             st.write(f"**Retrieved Chunk {i}**")
                             st.write(result["chunk"])
 
-                            st.write(
-                                f"Similarity Score: {result['score']:.3f}"
-                            )
+                            
 
                     st.session_state.messages.append({
                         "role": "assistant",
